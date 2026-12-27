@@ -26,10 +26,10 @@ if ($with_aes3d)
 {
 	if (isset($_GET['aes3d']) && $_GET['aes3d'] != 0)
 	{
-		echo '<a href="' . $_SERVER['PHP_SELF'] . '?aes3d=0">Normal version</a>';
+		echo '<a href="?aes3d=0">Normal version</a>';
 	} else
 	{
-		echo '<a href="' . $_SERVER['PHP_SELF'] . '?aes3d=1">Version with 3D-effects</a>';
+		echo '<a href="?aes3d=1">Version with 3D-effects</a>';
 	}
 	echo "<hr />\n";
 }
