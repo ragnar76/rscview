@@ -66,6 +66,7 @@ _WORD Objc_Get_Parent(const OBJECT *tree, _WORD obj);
 _WORD Objc_Get_Parent_Root(const OBJECT *tree, _WORD obj);
 
 _WORD Objc_Count(OBJECT *tree, _WORD start);
+_WORD Objc_Count_Safe(OBJECT *tree, _WORD start, _WORD max_objects);
 _WORD Objc_Delete(OBJECT *tree, _WORD idx);
 void Objc_Unlink(OBJECT *tree, _WORD idx);
 _WORD Objc_Add(OBJECT *tree, _WORD parent, _WORD idx);

@@ -837,7 +837,16 @@ void html_out_header(RSCFILE *file, rsc_opts *opts, GString *out, const char *ti
 		g_string_append_printf(out, "<meta http-equiv=\"content-type\" content=\"text/html;charset=%s\"%s\n", charset, html_closer);
 	g_string_append_printf(out, "<meta name=\"GENERATOR\" content=\"%s %s\"%s\n", program_name, program_version, html_closer);
 	if (title)
-		g_string_append_printf(out, "<title>%s</title>\n", title);
+	{
+		/*
+		 * title often comes straight from a filename the visitor chose
+		 * (upload, "url=", or embedded tree names); never put it into
+		 * the page unescaped, or it is a reflected-XSS hole (B8/B9)
+		 */
+		char *title_quoted = html_quote_name(title, QUOTE_UNICODE);
+		g_string_append_printf(out, "<title>%s</title>\n", title_quoted ? title_quoted : title);
+		g_free(title_quoted);
+	}
 
 	if (treeindex >= 0)
 	{

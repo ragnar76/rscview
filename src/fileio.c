@@ -507,7 +507,8 @@ char *rsx_basename(const char *name)
 	static char namebuf[FNAMELEN+1];
 	char *dotp;
 
-	strcpy(namebuf, name);
+	/* names from an attacker-chosen upload/URL can be longer than FNAMELEN */
+	snprintf(namebuf, sizeof(namebuf), "%s", name);
 	dotp = strrchr(namebuf, '.');
 	if (dotp != NULL && strcasecmp(dotp + 1, "rsc") == 0)
 		*dotp = '\0';
@@ -608,16 +609,22 @@ static _BOOL is_menu(OBJECT *tree)
 		(title = tree[titlebox].ob_head) == NIL ||
 		(menubox = tree[workscreen].ob_head) == NIL)
 		return FALSE;
-	do
 	{
-		if (tree[title].ob_type != G_TITLE ||
-			tree[title].ob_head != NIL ||
-			tree[menubox].ob_type != G_BOX ||
-			tree[menubox].ob_head == NIL)
+		/* a corrupted ob_next chain could otherwise loop forever */
+		int guard = 32000;
+		do
+		{
+			if (tree[title].ob_type != G_TITLE ||
+				tree[title].ob_head != NIL ||
+				tree[menubox].ob_type != G_BOX ||
+				tree[menubox].ob_head == NIL)
+				return FALSE;
+			title = tree[title].ob_next;
+			menubox = tree[menubox].ob_next;
+		} while (title != titlebox && menubox != workscreen && --guard > 0);
+		if (guard <= 0)
 			return FALSE;
-		title = tree[title].ob_next;
-		menubox = tree[menubox].ob_next;
-	} while (title != titlebox && menubox != workscreen);
+	}
 	if (title != titlebox || menubox != workscreen)
 		return FALSE;
 	return TRUE;
@@ -629,8 +636,9 @@ static _BOOL any_exit(OBJECT *tree)
 {
 	_WORD i = 0;
 	_UWORD flags;
-	
-	for (;;)
+	int guard = 32000; /* a tree without OF_LASTOB would otherwise read past the array */
+
+	for (; guard > 0; --guard)
 	{
 		flags = tree[i].ob_flags;
 		if (!(flags & OF_HIDETREE))
@@ -642,7 +650,8 @@ static _BOOL any_exit(OBJECT *tree)
 		if (tree[i].ob_flags & OF_LASTOB)
 			return FALSE;
 		++i;
-	}		
+	}
+	return FALSE;
 }
 
 static _BOOL Form_Al_is_Str_Ok(const char *str)
@@ -780,7 +789,7 @@ static _BOOL rsc_load_trees(RSCFILE *file)
 		{
 			return FALSE;
 		}
-		tree->rt_nobs = Objc_Count(ob, ROOT);
+		tree->rt_nobs = Objc_Count_Safe(ob, ROOT, (_WORD)file->header.rsh_nobs);
 		tree->rt_obnames = g_new0(char, tree->rt_nobs * (MAXNAMELEN + 1));
 	}
 
@@ -1920,7 +1929,7 @@ static _BOOL is_emutos_aes(RSCFILE *file)
 	 */
 	if ((tree = rsc_tree_index(file, 2, RT_DIALOG)) == NULL)
 		return FALSE;
-	if (Objc_Count(tree->rt_objects.dial.di_tree, ROOT) != 3)
+	if (Objc_Count_Safe(tree->rt_objects.dial.di_tree, ROOT, (_WORD)file->header.rsh_nobs) != 3)
 		return FALSE;
 	if (rsc_tree_index(file, 3, RT_DIALOG) != NULL)
 		return FALSE;
@@ -1968,7 +1977,7 @@ static _BOOL is_emutos_desktop(RSCFILE *file)
 		return FALSE;
 	if ((rsctree = rsc_tree_index(file, ADDINFO, RT_UNKNOWN)) == NULL || rsctree->rt_type != RT_DIALOG)
 		return FALSE;
-	if (Objc_Count(rsctree->rt_objects.dial.di_tree, ROOT) < 10)
+	if (Objc_Count_Safe(rsctree->rt_objects.dial.di_tree, ROOT, (_WORD)file->header.rsh_nobs) < 10)
 		return FALSE;
 	ob = rsctree->rt_objects.dial.di_tree + 2;
 	if (ob->ob_type != G_STRING)

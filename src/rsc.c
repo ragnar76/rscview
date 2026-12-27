@@ -398,14 +398,9 @@ RSCFILE *rsc_new_file(const char *filename, const char *basename)
 	
 	if ((file = g_new0(RSCFILE, 1)) == NULL)
 		return NULL;
-	if (filename != NULL)
-	{
-		strcpy(file->rsc_rsxfilename, filename);
-	} else
-	{
-		strcpy(file->rsc_rsxfilename, "");
-	}
-	strcpy(file->rsc_rsxname, basename);
+	/* filename/basename may come from an attacker-chosen upload or URL */
+	snprintf(file->rsc_rsxfilename, sizeof(file->rsc_rsxfilename), "%s", filename != NULL ? filename : "");
+	snprintf(file->rsc_rsxname, sizeof(file->rsc_rsxname), "%s", basename);
 	rsc_init_file(file);
 	return file;
 }

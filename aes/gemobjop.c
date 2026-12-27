@@ -144,17 +144,31 @@ void everyobj(OBJECT *tree, _WORD thisobj, _WORD last, EVERYOBJ_CALLBACK routine
 _WORD get_par(OBJECT *tree, _WORD obj)
 {
 	_WORD pobj;
+	int guard;
 
 	pobj = obj;
 
-	if (obj == ROOT)
+	if (obj == ROOT || obj < 0)
 		return NIL;
 
+	/*
+	 * A corrupted/crafted ob_next chain can make this walk off into
+	 * negative or otherwise invalid indices instead of ever reaching a
+	 * node whose ob_tail equals "obj"; without a bound that is an
+	 * out-of-bounds read (seen in practice with real, unmodified files)
+	 */
+	guard = 32000;
 	do
 	{
 		obj = pobj;
+		if (obj < 0)
+			return NIL;
 		pobj = tree[obj].ob_next;
-	} while (tree[pobj].ob_tail != obj);
+		if (pobj < 0)
+			return NIL;
+	} while (tree[pobj].ob_tail != obj && --guard > 0);
+	if (guard <= 0)
+		return NIL;
 
 	return pobj;
 }

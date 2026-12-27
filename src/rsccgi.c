@@ -13,6 +13,11 @@
 #include <curl/curl.h>
 #include <sys/time.h>
 #include <utime.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#endif
 #include "portvdi.h"
 #include "nls.h"
 #include "fileio.h"
@@ -28,14 +33,13 @@
 #include "html.h"
 
 
+/*
+ * only allow what a "paste the URL of your .rsc file" feature actually
+ * needs; ftp/scp/sftp/tftp just widen the attack surface for no benefit
+ */
 #define ALLOWED_PROTOS ( \
-	CURLPROTO_FTP | \
-	CURLPROTO_FTPS | \
 	CURLPROTO_HTTP | \
-	CURLPROTO_HTTPS | \
-	CURLPROTO_SCP | \
-	CURLPROTO_SFTP | \
-	CURLPROTO_TFTP)
+	CURLPROTO_HTTPS)
 
 char const program_name[] = "rscview.cgi";
 char const program_version[] = RSCVIEW_VERSION;
@@ -209,9 +213,12 @@ static void generate_imagemap(RSCTREE *tree, rsc_opts *opts, GString *out)
 	_WORD j;
 	GRECT gr;
 	_WORD dx, dy;
-	
+	char *name_quoted;
+
 	UNUSED(opts);
-	g_string_append_printf(out, "<map name=\"%s\">\n", tree->rt_name);
+	name_quoted = html_quote_name(tree->rt_name, QUOTE_UNICODE|QUOTE_LABEL);
+	g_string_append_printf(out, "<map name=\"%s\">\n", name_quoted ? name_quoted : tree->rt_name);
+	g_free(name_quoted);
 	if (tree->rt_type == RT_MENU)
 	{
 		obj = tree->rt_objects.menu.mn_tree;
@@ -230,15 +237,19 @@ static void generate_imagemap(RSCTREE *tree, rsc_opts *opts, GString *out)
 	
 	/*
 	 * if area definitions overlap, the first one will be used,
-	 * so we have to output them in reverse order
+	 * so we have to output them in reverse order.
+	 * A corrupted/crafted file may never set OF_LASTOB; stop at
+	 * rt_nobs, the number of objects this tree actually has,
+	 * instead of scanning past the end of the array.
 	 */
-	for (j = 0; !(obj[j].ob_flags & OF_LASTOB); j++)
+	for (j = 0; j < (_WORD)tree->rt_nobs - 1 && !(obj[j].ob_flags & OF_LASTOB); j++)
 	{
 	}
-	
+
 	while (j >= 0)
 	{
 		const char *name;
+		char *name_quoted;
 		_WORD x, y, w, h;
 		_WORD type;
 		char sbuf[128];
@@ -259,7 +270,9 @@ static void generate_imagemap(RSCTREE *tree, rsc_opts *opts, GString *out)
 		name = ob_name(tree->rt_file, tree, j);
 		if (name)
 		{
-			g_string_append_printf(out, "&#10;%s", name);
+			name_quoted = html_quote_name(name, QUOTE_UNICODE);
+			g_string_append_printf(out, "&#10;%s", name_quoted ? name_quoted : name);
+			g_free(name_quoted);
 		}
 		x = x - dx;
 		y = y - dy;
@@ -350,14 +363,23 @@ static _WORD write_image(RSCTREE *tree, rsc_opts *opts, _WORD x, _WORD y, _WORD 
 	{
 		KINFO(("write_image: %s: %s\n", filename, strerror(err)));
 	}
-	g_string_append_printf(out, "<p id=\"%s\">%s:<br /><img src=\"%s/%s\" width=\"%d\" height=\"%d\" style=\"border:0;\" alt=\"%s\"",
-		tree->rt_name, tree->rt_name,
-		opts->ref_output_dir ? opts->ref_output_dir : ".", namebuf,
-		w, h,
-		tree->rt_name);
-	if (write_imagemap)
 	{
-		g_string_append_printf(out, " usemap=\"#%s\"", tree->rt_name);
+		/* tree->rt_name comes from the uploaded/fetched file itself (B9) */
+		char *id_quoted = html_quote_name(tree->rt_name, QUOTE_UNICODE|QUOTE_LABEL);
+		char *text_quoted = html_quote_name(tree->rt_name, QUOTE_UNICODE);
+		const char *id_safe = id_quoted ? id_quoted : tree->rt_name;
+		const char *text_safe = text_quoted ? text_quoted : tree->rt_name;
+		g_string_append_printf(out, "<p id=\"%s\">%s:<br /><img src=\"%s/%s\" width=\"%d\" height=\"%d\" style=\"border:0;\" alt=\"%s\"",
+			id_safe, text_safe,
+			opts->ref_output_dir ? opts->ref_output_dir : ".", namebuf,
+			w, h,
+			text_safe);
+		if (write_imagemap)
+		{
+			g_string_append_printf(out, " usemap=\"#%s\"", id_safe);
+		}
+		g_free(id_quoted);
+		g_free(text_quoted);
 	}
 	g_string_append_printf(out, " /></p>\n");
 	if (write_imagemap)
@@ -838,9 +860,11 @@ static gboolean display_tree(const char *filename, rsc_opts *opts, GString *out,
 	file = load_all(filename, gl_wchar, gl_hchar, opts->lang, load_flags, opts->po_dir);
 	if (file == NULL)
 	{
+		char *name_quoted = html_quote_name(rsc_basename(filename), QUOTE_UNICODE);
 		html_out_header(NULL, opts, out, _("404 Not Found"), -1, TRUE);
-		g_string_append_printf(out, "%s: %s\n", rsc_basename(filename), strerror(errno));
+		g_string_append_printf(out, "%s: %s\n", name_quoted ? name_quoted : rsc_basename(filename), strerror(errno));
 		html_out_trailer(NULL, opts, out, -1, TRUE);
+		g_free(name_quoted);
 	} else
 	{
 		if (opts->charset)
@@ -849,6 +873,14 @@ static gboolean display_tree(const char *filename, rsc_opts *opts, GString *out,
 			if (cset >= 0)
 				file->rsc_nls_domain.fontset = cset;
 		}
+
+		/*
+		 * an out-of-range "index=" used to crash html_out_header's
+		 * prev/next links with a NULL-pointer dereference; fall back
+		 * to "show all trees" instead of trusting the caller's number
+		 */
+		if (treeindex >= 0 && treeindex >= (_WORD)file->rsc_ntrees)
+			treeindex = -1;
 
 		open_screen(opts);
 		vst_font(vdi_handle, file->rsc_nls_domain.fontset);
@@ -898,9 +930,11 @@ static gboolean display_file(const char *filename, rsc_opts *opts, GString *out)
 	file = load_all(filename, gl_wchar, gl_hchar, opts->lang, load_flags, opts->po_dir);
 	if (file == NULL)
 	{
+		char *name_quoted = html_quote_name(rsc_basename(filename), QUOTE_UNICODE);
 		html_out_header(NULL, opts, out, _("404 Not Found"), -1, TRUE);
-		g_string_append_printf(out, "%s: %s\n", rsc_basename(filename), strerror(errno));
+		g_string_append_printf(out, "%s: %s\n", name_quoted ? name_quoted : rsc_basename(filename), strerror(errno));
 		html_out_trailer(NULL, opts, out, -1, TRUE);
+		g_free(name_quoted);
 	} else
 	{
 		if (opts->charset)
@@ -1087,6 +1121,11 @@ static const char *currdate(void)
 
 /* ------------------------------------------------------------------------- */
 
+static char *safe_cache_name(const char *name);
+#if !defined(_WIN32)
+static curl_socket_t mycurl_opensocket(void *clientp, curlsocktype purpose, struct curl_sockaddr *address);
+#endif
+
 static char *curl_download(CURL *curl, rsc_opts *opts, GString *body, const char *filename)
 {
 	char *local_filename;
@@ -1099,9 +1138,13 @@ static char *curl_download(CURL *curl, rsc_opts *opts, GString *body, const char
 	char err[CURL_ERROR_SIZE];
 	char *content_type;
 
+	{
+		char *safe_name = safe_cache_name(filename);
+		local_filename = g_build_filename(opts->output_dir, safe_name, NULL);
+		g_free(safe_name);
+	}
 	curl_easy_setopt(curl, CURLOPT_URL, filename);
 	curl_easy_setopt(curl, CURLOPT_REFERER, filename);
-	local_filename = g_build_filename(opts->output_dir, hyp_basename(filename), NULL);
 	parms.filename = local_filename;
 	parms.fp = NULL;
 	parms.opts = opts;
@@ -1109,8 +1152,12 @@ static char *curl_download(CURL *curl, rsc_opts *opts, GString *body, const char
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &parms);
 	curl_easy_setopt(curl, CURLOPT_STDERR, opts->errorfile);
 	curl_easy_setopt(curl, CURLOPT_PROTOCOLS, ALLOWED_PROTOS);
+#if !defined(_WIN32)
+	curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, mycurl_opensocket);
+#endif
 	curl_easy_setopt(curl, CURLOPT_ENCODING, "");
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, (long)1);
+	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, (long)5);
 	curl_easy_setopt(curl, CURLOPT_FILETIME, (long)1);
 	curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, mycurl_trace);
 	curl_easy_setopt(curl, CURLOPT_DEBUGDATA, &parms);
@@ -1126,9 +1173,6 @@ static char *curl_download(CURL *curl, rsc_opts *opts, GString *body, const char
 		curlcode = curl_easy_setopt(curl, CURLOPT_TIMEVALUE, (long)st.st_mtime);
 	}
 	
-	/*
-	 * TODO: reject attempts to connect to local addresses
-	 */
 	curlcode = curl_easy_perform(curl);
 	
 	respcode = 0;
@@ -1158,16 +1202,17 @@ static char *curl_download(CURL *curl, rsc_opts *opts, GString *body, const char
 	} else if ((respcode != 200 && respcode != 304) ||
 		(respcode == 200 && content_type != NULL && strcmp(content_type, "text/plain") == 0))
 	{
-		/* most likely the downloaded data will contain the error page */
-		parms.fp = hyp_utf8_fopen(local_filename, "rb");
-		if (parms.fp != NULL)
-		{
-			size_t nread;
-			
-			while ((nread = fread(err, 1, sizeof(err), parms.fp)) > 0)
-				g_string_append_len(body, err, nread);
-			hyp_utf8_fclose(parms.fp);
-		}
+		/*
+		 * most likely the downloaded data is an error page from the remote
+		 * server (or whatever is listening there); never put its content
+		 * into our own HTML unescaped, that would let any server we are
+		 * pointed at inject script into this page (reflected XSS)
+		 */
+		char msg[128];
+		snprintf(msg, sizeof(msg), _("the remote server returned HTTP status %ld"), respcode);
+		html_out_header(NULL, opts, body, _("Download error"), -1, TRUE);
+		g_string_append(body, msg);
+		html_out_trailer(NULL, opts, body, -1, TRUE);
 		unlink(local_filename);
 		g_free(local_filename);
 		local_filename = NULL;
@@ -1194,6 +1239,123 @@ static gboolean has_extension(const char *filename, const char *ext)
 		return FALSE;
 	return g_ascii_strcasecmp(p + 1, ext) == 0;
 }
+
+/*
+ * Turn an attacker-chosen name (upload filename, or the basename of a
+ * "url=" download) into something safe to create inside opts->output_dir:
+ * only letters, digits, '_' and '-' and, if it is one we understand, a
+ * single recognized extension; everything else becomes '_'. Anything
+ * else gets ".rsc" appended, same as hypview.cgi's safe_cache_name.
+ * The caller still gets to view/upload whatever .rsc/.rso/... file they
+ * like -- this only prevents the saved name from being an executable
+ * script or dotfile such as ".htaccess".
+ */
+static char *safe_cache_name(const char *name)
+{
+	static const char *const allowed_ext[] = { "rsc", "rso", "hrd", "rsd", "def", "dfn" };
+	const char *base;
+	const char *dot;
+	gboolean ok_ext = FALSE;
+	size_t i;
+	char *out;
+	char *p;
+	size_t dotpos = 0;
+
+	base = hyp_basename(name);
+	if (empty(base))
+		return g_strdup_printf("upload_%08lx.rsc", (unsigned long)getpid());
+
+	/* keep it short; the original loader code assumes names fit a fixed buffer */
+	if (strlen(base) > 48)
+		base += strlen(base) - 48;
+
+	dot = strrchr(base, '.');
+	if (dot != NULL)
+	{
+		dotpos = (size_t)(dot - base);
+		for (i = 0; i < sizeof(allowed_ext) / sizeof(allowed_ext[0]); i++)
+		{
+			if (g_ascii_strcasecmp(dot + 1, allowed_ext[i]) == 0)
+			{
+				ok_ext = TRUE;
+				break;
+			}
+		}
+	}
+
+	out = g_strdup(base);
+	for (p = out, i = 0; *p != '\0'; p++, i++)
+	{
+		unsigned char c = (unsigned char)*p;
+		if (c == '.' && ok_ext && i == dotpos)
+			continue;
+		if (c == '_' || c == '-' || g_ascii_isalnum(c))
+			continue;
+		*p = '_';
+	}
+	if (!ok_ext)
+	{
+		char *tmp = g_strconcat(out, ".rsc", NULL);
+		g_free(out);
+		out = tmp;
+	}
+	return out;
+}
+
+/*
+ * Reject outgoing connections ("url=...") to loopback, link-local and
+ * private addresses, so the "download a .rsc from a URL" feature cannot
+ * be used to probe or reach internal services (SSRF).
+ */
+#if !defined(_WIN32)
+static curl_socket_t mycurl_opensocket(void *clientp, curlsocktype purpose, struct curl_sockaddr *address)
+{
+	UNUSED(clientp);
+	UNUSED(purpose);
+	if (address->family == AF_INET)
+	{
+		_ULONG h = ntohl(((struct sockaddr_in *)&address->addr)->sin_addr.s_addr);
+		if ((h >> 24) == 0 ||								/* 0.0.0.0/8 */
+			(h >> 24) == 127 ||								/* 127.0.0.0/8 */
+			(h >> 24) == 10 ||								/* 10.0.0.0/8 */
+			(h >> 20) == ((172u << 4) | 1) ||					/* 172.16.0.0/12 */
+			(h >> 16) == ((192u << 8) | 168) ||				/* 192.168.0.0/16 */
+			(h >> 16) == ((169u << 8) | 254))					/* 169.254.0.0/16, incl. cloud metadata */
+			return CURL_SOCKET_BAD;
+	}
+#ifdef AF_INET6
+	else if (address->family == AF_INET6)
+	{
+		struct in6_addr *a6 = &((struct sockaddr_in6 *)&address->addr)->sin6_addr;
+		gboolean loopback = TRUE, v4mapped = TRUE;
+		int i;
+		for (i = 0; i < 15; i++)
+		{
+			if (a6->s6_addr[i] != 0)
+				loopback = FALSE;
+			if (i < 10 && a6->s6_addr[i] != 0)
+				v4mapped = FALSE;
+		}
+		if (loopback && a6->s6_addr[15] == 1)
+			return CURL_SOCKET_BAD;												/* ::1 */
+		if ((a6->s6_addr[0] & 0xfe) == 0xfc)
+			return CURL_SOCKET_BAD;												/* fc00::/7, unique local */
+		if (a6->s6_addr[0] == 0xfe && (a6->s6_addr[1] & 0xc0) == 0x80)
+			return CURL_SOCKET_BAD;												/* fe80::/10, link-local */
+		if (v4mapped && a6->s6_addr[10] == 0xff && a6->s6_addr[11] == 0xff)
+		{
+			_ULONG h = ((_ULONG)a6->s6_addr[12] << 24) | ((_ULONG)a6->s6_addr[13] << 16) |
+				((_ULONG)a6->s6_addr[14] << 8) | a6->s6_addr[15];
+			if ((h >> 24) == 0 || (h >> 24) == 127 || (h >> 24) == 10 ||
+				(h >> 20) == ((172u << 4) | 1) || (h >> 16) == ((192u << 8) | 168) ||
+				(h >> 16) == ((169u << 8) | 254))
+				return CURL_SOCKET_BAD;
+		}
+	}
+#endif
+	return socket(address->family, address->socktype, address->protocol);
+}
+#endif /* !_WIN32 */
 
 /*****************************************************************************/
 /* ------------------------------------------------------------------------- */
@@ -1297,6 +1459,24 @@ int main(void)
 		cgi_scriptname = cgiScriptName;
 	
 	opts->lang = cgiFormString("lang");
+	if (opts->lang != NULL)
+	{
+		/*
+		 * a language code is a handful of letters/digits/'_'/'-';
+		 * reject anything else (crashes the PNG text renderer with
+		 * long/binary input, and gets echoed into filenames/HTML
+		 * downstream) rather than trying to sanitize it
+		 */
+		const char *p;
+		gboolean lang_ok = strlen(opts->lang) <= 16 && opts->lang[0] != '\0';
+		for (p = opts->lang; lang_ok && *p != '\0'; p++)
+			lang_ok = g_ascii_isalnum((unsigned char)*p) || *p == '_' || *p == '-';
+		if (!lang_ok)
+		{
+			g_free(opts->lang);
+			opts->lang = NULL;
+		}
+	}
 	if ((val = cgiFormString("cached")) != NULL)
 	{
 		opts->cgi_cached = (int)strtol(val, NULL, 10) != 0;
@@ -1332,7 +1512,18 @@ int main(void)
 		char *filename = g_strdup(url);
 		char *scheme = empty(filename) ? g_strdup("undefined") : uri_has_scheme(filename) ? g_strndup(filename, strchr(filename, ':') - filename) : g_strdup("file");
 		
-		if (filename && filename[0] == '/')
+		if (filename && filename[0] == '/' && strstr(filename, "..") != NULL)
+		{
+			/*
+			 * "/../.." would escape DOCUMENT_ROOT and let the caller read
+			 * any file on the server readable by the web server user
+			 */
+			html_out_header(NULL, opts, body, _("403 Forbidden"), -1, TRUE);
+			g_string_append(body, _("Sorry, this URL is not supported by this service.\n"));
+			html_out_trailer(NULL, opts, body, -1, TRUE);
+			g_free(filename);
+			filename = NULL;
+		} else if (filename && filename[0] == '/')
 		{
 			html_referer_url = filename;
 			filename = g_strconcat(cgiDocumentRoot, filename, NULL);
@@ -1341,6 +1532,7 @@ int main(void)
 			/*
 			 * disallow file URIs, they would resolve to local files on the WEB server
 			 */
+			char *scheme_quoted = html_quote_name(scheme, QUOTE_UNICODE);
 			html_out_header(NULL, opts, body, _("403 Forbidden"), -1, TRUE);
 			g_string_append_printf(body,
 				_("Sorry, this type of\n"
@@ -1348,7 +1540,8 @@ int main(void)
 				  "<a href=\"http://www.iana.org/assignments/uri-schemes.html\">scheme</a>\n"
 				  "(<q>%s</q>) is not\n"
 				  "supported by this service. Please check that you entered the URL correctly.\n"),
-				scheme);
+				scheme_quoted ? scheme_quoted : scheme);
+			g_free(scheme_quoted);
 			html_out_trailer(NULL, opts, body, -1, TRUE);
 			g_free(filename);
 			filename = NULL;
@@ -1368,7 +1561,8 @@ int main(void)
 				
 				if (opts->cgi_cached)
 				{
-					html_referer_url = g_strdup(hyp_basename(filename));
+					/* must match the name curl_download() actually saved it under */
+					html_referer_url = safe_cache_name(filename);
 					local_filename = g_build_filename(opts->output_dir, html_referer_url, NULL);
 					g_free(filename);
 					filename = local_filename;
@@ -1472,7 +1666,9 @@ int main(void)
 #endif
 				} else
 				{
-					local_filename = g_build_filename(opts->output_dir, hyp_basename(filename), NULL);
+					char *safe_name = safe_cache_name(filename);
+					local_filename = g_build_filename(opts->output_dir, safe_name, NULL);
+					g_free(safe_name);
 				}
 	
 				if (first)
@@ -1484,10 +1680,12 @@ int main(void)
 				if (fp == NULL)
 				{
 					const char *err = hyp_utf8_strerror(errno);
+					char *name_quoted = html_quote_name(hyp_basename(filename), QUOTE_UNICODE);
 					hyp_utf8_fprintf(opts->errorfile, "\n%s: %s\n", local_filename, err);
 					html_out_header(NULL, opts, body, _("404 Not Found"), -1, TRUE);
-					g_string_append_printf(body, "%s: %s\n", hyp_basename(filename), err);
+					g_string_append_printf(body, "%s: %s\n", name_quoted ? name_quoted : hyp_basename(filename), err);
 					html_out_trailer(NULL, opts, body, -1, TRUE);
+					g_free(name_quoted);
 					exit_status = EXIT_FAILURE;
 				} else
 				{
@@ -1500,10 +1698,14 @@ int main(void)
 				{
 					if (rsc_filename != NULL)
 					{
+						char *q1 = html_quote_name(hyp_basename(rsc_filename), QUOTE_UNICODE);
+						char *q2 = html_quote_name(hyp_basename(filename), QUOTE_UNICODE);
 						hyp_utf8_fprintf(opts->errorfile, " duplicate RSC\n");
 						html_out_header(NULL, opts, body, _("More than one resource file specified"), -1, TRUE);
-						g_string_append_printf(body, "%s, %s\n", hyp_basename(rsc_filename), hyp_basename(filename));
+						g_string_append_printf(body, "%s, %s\n", q1 ? q1 : hyp_basename(rsc_filename), q2 ? q2 : hyp_basename(filename));
 						html_out_trailer(NULL, opts, body, -1, TRUE);
+						g_free(q1);
+						g_free(q2);
 						exit_status = EXIT_FAILURE;
 					} else
 					{
